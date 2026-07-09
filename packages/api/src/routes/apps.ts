@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { setCookie, getCookie, deleteCookie } from "hono/cookie";
+import { createHash, randomBytes } from "crypto";
 import { z } from "zod";
 import { db } from "@onecli/db";
 import type { ApiEnv } from "../types";
@@ -70,6 +71,21 @@ import { logger } from "../lib/logger";
 const docsBaseURL = "https://onecli.sh/docs/guides/credential-stubs";
 
 const toggleSchema = z.object({ enabled: z.boolean() });
+
+const generatePkceVerifier = () => randomBytes(32).toString("base64url");
+
+const pkceChallenge = (verifier: string) =>
+  createHash("sha256").update(verifier).digest("base64url");
+
+const getDeviceCodeMethod = (
+  appDef: NonNullable<ReturnType<typeof getApp>>,
+) => {
+  const methods = [
+    appDef.connectionMethod,
+    ...(appDef.additionalMethods ?? []),
+  ];
+  return methods.find((method) => method.type === "device_code");
+};
 
 export const appRoutes = () => {
   const app = new Hono<ApiEnv>();
@@ -408,12 +424,21 @@ export const appRoutes = () => {
 
       const redirectUri = `${getRequestOrigin(c.req.raw)}/v1/apps/${provider}/callback`;
       const scopes = appDef.connectionMethod.defaultScopes ?? [];
+      const codeVerifier = appDef.connectionMethod.pkce
+        ? generatePkceVerifier()
+        : undefined;
 
       const authUrl = appDef.connectionMethod.buildAuthUrl({
         appCredentials: creds,
         redirectUri,
         scopes,
         state,
+        ...(codeVerifier
+          ? {
+              codeChallenge: pkceChallenge(codeVerifier),
+              nonce: generateNonce(),
+            }
+          : {}),
       });
 
       setCookie(c, "oauth_state", state, {
@@ -424,7 +449,184 @@ export const appRoutes = () => {
         maxAge: 600,
       });
 
+      if (codeVerifier) {
+        setCookie(c, `oauth_pkce_${provider}`, codeVerifier, {
+          httpOnly: true,
+          secure: NODE_ENV === "production",
+          sameSite: "Lax",
+          path: `/v1/apps/${provider}/callback`,
+          maxAge: 600,
+        });
+      }
+
       return c.redirect(authUrl);
+    },
+  );
+
+  // ── POST /apps/:provider/device-code ── OAuth device-code start ─────────
+  app.post(
+    "/:provider/device-code",
+    auth({ requireProject: false }),
+    async (c) => {
+      const auth = c.get("auth");
+      const provider = c.req.param("provider")!;
+      const appDef = getApp(provider);
+
+      if (!appDef || !appDef.available) {
+        return c.json(
+          { error: `Provider "${provider}" is not available` },
+          400,
+        );
+      }
+
+      const method = getDeviceCodeMethod(appDef);
+      if (!method) {
+        return c.json(
+          {
+            error: `Provider "${provider}" does not support device-code OAuth`,
+          },
+          400,
+        );
+      }
+
+      const projectId = requireProjectId(auth);
+      const resolved = await resolveAppCredentials(
+        projectId,
+        appDef,
+        auth.organizationId,
+      );
+
+      try {
+        const result = await method.startDeviceAuthorization({
+          appCredentials: resolved?.values ?? {},
+          scopes: method.defaultScopes ?? [],
+        });
+        return c.json(result);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Device-code start failed";
+        return c.json({ error: message }, 502);
+      }
+    },
+  );
+
+  // ── POST /apps/:provider/device-code/exchange ── OAuth device-code poll ─
+  app.post(
+    "/:provider/device-code/exchange",
+    auth({ requireProject: false }),
+    async (c) => {
+      const auth = c.get("auth");
+      const provider = c.req.param("provider")!;
+      const appDef = getApp(provider);
+
+      if (!appDef || !appDef.available) {
+        return c.json(
+          { error: `Provider "${provider}" is not available` },
+          400,
+        );
+      }
+
+      const method = getDeviceCodeMethod(appDef);
+      if (!method) {
+        return c.json(
+          {
+            error: `Provider "${provider}" does not support device-code OAuth`,
+          },
+          400,
+        );
+      }
+
+      const body = (await c.req.json().catch(() => null)) as {
+        device_code?: string;
+        connectionId?: string;
+        label?: string;
+      } | null;
+
+      if (!body?.device_code?.trim()) {
+        return c.json({ error: "device_code is required" }, 400);
+      }
+
+      const projectId = requireProjectId(auth);
+      const resolved = await resolveAppCredentials(
+        projectId,
+        appDef,
+        auth.organizationId,
+      );
+
+      let result;
+      try {
+        result = await method.exchangeDeviceCode({
+          appCredentials: resolved?.values ?? {},
+          deviceCode: body.device_code,
+        });
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Device-code exchange failed";
+        if (message === "authorization_pending") {
+          return c.json({ status: "pending", error: message }, 202);
+        }
+        if (message === "slow_down") {
+          return c.json({ status: "slow_down", error: message }, 429);
+        }
+        return c.json({ error: message }, 502);
+      }
+
+      const { credentials, scopes, metadata } = result;
+      await getConnectionHooks().beforeConnect(auth.organizationId, appDef);
+
+      const connectionOpts = {
+        scopes,
+        metadata,
+        label: body.label?.trim() || undefined,
+        appConfigId: resolved?.appConfigId,
+      };
+
+      if (body.connectionId) {
+        await reconnectConnection(
+          { projectId },
+          body.connectionId,
+          credentials,
+          connectionOpts,
+        );
+      } else {
+        const existing = await listConnectionsByProvider(
+          { projectId },
+          provider,
+        );
+        const effectiveLabel =
+          connectionOpts.label || extractLabel(metadata) || null;
+        const duplicate = effectiveLabel
+          ? existing.find(
+              (conn) =>
+                conn.label?.toLowerCase().trim() ===
+                effectiveLabel.toLowerCase().trim(),
+            )
+          : existing[0];
+
+        if (duplicate) {
+          await reconnectConnection(
+            { projectId },
+            duplicate.id,
+            credentials,
+            connectionOpts,
+          );
+        } else {
+          await getConnectionHooks().beforeCreate(auth.organizationId);
+          await createConnection(
+            { projectId },
+            provider,
+            credentials,
+            connectionOpts,
+          );
+        }
+      }
+
+      if (appDef.blocklist?.length) {
+        await initBlocklistDefaults({ projectId }, provider, appDef.blocklist);
+      }
+
+      invalidateGatewayCache(c.req.raw);
+      return c.json({ success: true });
     },
   );
 
@@ -532,6 +734,9 @@ export const appRoutes = () => {
         appCredentials: resolved.values,
         callbackParams,
         redirectUri,
+        codeVerifier: appDef.connectionMethod.pkce
+          ? getCookie(c, `oauth_pkce_${provider}`)
+          : undefined,
       });
 
       const { credentials, scopes, metadata } = result;
@@ -597,6 +802,11 @@ export const appRoutes = () => {
       deleteCookie(c, "oauth_state", {
         path: `/v1/apps/${provider}/callback`,
       });
+      if (appDef.connectionMethod.pkce) {
+        deleteCookie(c, `oauth_pkce_${provider}`, {
+          path: `/v1/apps/${provider}/callback`,
+        });
+      }
 
       return c.redirect(
         `${appOrigin}/app-connect/${provider}?${successParams}`,

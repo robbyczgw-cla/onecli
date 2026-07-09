@@ -36,7 +36,12 @@ interface AppDetailProps {
     icon: string;
     darkIcon?: string;
     description: string;
-    connectionType: "oauth" | "api_key" | "credentials_import" | "cloud_only";
+    connectionType:
+      | "oauth"
+      | "device_code"
+      | "api_key"
+      | "credentials_import"
+      | "cloud_only";
     defaultScopes: string[];
     permissions: OAuthPermission[];
     blocklist?: { id: string; name: string; hostPattern: string }[];

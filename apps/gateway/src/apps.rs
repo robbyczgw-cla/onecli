@@ -100,6 +100,8 @@ pub(crate) enum ClientCredentialMethod {
     Body,
     /// Send `Authorization: Basic base64(client_id:client_secret)` header (Notion).
     BasicAuth,
+    /// Public OAuth client: send `client_id` only, no client secret.
+    None,
 }
 
 /// Configuration for refreshing expired OAuth tokens.
@@ -236,6 +238,15 @@ static LINKEDIN_REFRESH: RefreshConfig = RefreshConfig {
     client_secret_env: "LINKEDIN_CLIENT_SECRET",
     body_format: TokenBodyFormat::Form,
     client_auth: ClientCredentialMethod::Body,
+};
+
+/// Refresh config for xAI OAuth public clients.
+static XAI_REFRESH: RefreshConfig = RefreshConfig {
+    token_url: "https://auth.x.ai/oauth2/token",
+    client_id_env: "XAI_CLIENT_ID",
+    client_secret_env: "",
+    body_format: TokenBodyFormat::Form,
+    client_auth: ClientCredentialMethod::None,
 };
 
 // ── Provider registry ──────────────────────────────────────────────────
@@ -795,6 +806,24 @@ static APP_PROVIDERS: &[AppProvider] = &[
             credential_host_field: None,
         }],
         refresh: None,
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
+    AppProvider {
+        provider: "xai",
+        display_name: "xAI / Grok",
+        host_rules: &[HostRule {
+            pattern: HostPattern::Exact("api.x.ai"),
+            path_prefix: None,
+            strategy: AuthStrategy::Bearer,
+            intercept: false,
+            credential_host_field: None,
+        }],
+        refresh: Some(&XAI_REFRESH),
         metadata_headers: &[],
         credential_headers: &[],
         credential_params: &[],
@@ -1460,15 +1489,27 @@ pub(crate) async fn refresh_access_token(
         None => std::env::var(config.client_id_env)
             .map_err(|_| anyhow::anyhow!("{} env var not set", config.client_id_env))?,
     };
-    let client_secret = match byoc_client_secret {
-        Some(secret) => secret.to_string(),
-        None => std::env::var(config.client_secret_env)
-            .map_err(|_| anyhow::anyhow!("{} env var not set", config.client_secret_env))?,
+    let client_secret = if matches!(config.client_auth, ClientCredentialMethod::None) {
+        None
+    } else {
+        Some(match (byoc_client_id, byoc_client_secret) {
+            (Some(_), None) => {
+                return Err(anyhow::anyhow!(
+                    "clientSecret is required for confidential OAuth refresh"
+                ));
+            }
+            (_, Some(secret)) => secret.to_string(),
+            (None, None) => std::env::var(config.client_secret_env)
+                .map_err(|_| anyhow::anyhow!("{} env var not set", config.client_secret_env))?,
+        })
     };
 
     let mut req = reqwest::Client::new().post(config.token_url);
 
     if matches!(config.client_auth, ClientCredentialMethod::BasicAuth) {
+        let client_secret = client_secret
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("clientSecret is required for Basic auth refresh"))?;
         let b64 = base64::engine::general_purpose::STANDARD;
         let encoded = b64.encode(format!("{client_id}:{client_secret}"));
         req = req.header("authorization", format!("Basic {encoded}"));
@@ -1477,13 +1518,16 @@ pub(crate) async fn refresh_access_token(
     let req = match (&config.body_format, &config.client_auth) {
         (TokenBodyFormat::Form, ClientCredentialMethod::Body) => req.form(&[
             ("client_id", client_id.as_str()),
-            ("client_secret", client_secret.as_str()),
+            (
+                "client_secret",
+                client_secret.as_deref().unwrap_or_default(),
+            ),
             ("refresh_token", refresh_token),
             ("grant_type", "refresh_token"),
         ]),
         (TokenBodyFormat::Json, ClientCredentialMethod::Body) => req.json(&serde_json::json!({
             "client_id": client_id,
-            "client_secret": client_secret,
+            "client_secret": client_secret.as_deref().unwrap_or_default(),
             "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         })),
@@ -1497,6 +1541,16 @@ pub(crate) async fn refresh_access_token(
                 "grant_type": "refresh_token",
             }))
         }
+        (TokenBodyFormat::Form, ClientCredentialMethod::None) => req.form(&[
+            ("client_id", client_id.as_str()),
+            ("refresh_token", refresh_token),
+            ("grant_type", "refresh_token"),
+        ]),
+        (TokenBodyFormat::Json, ClientCredentialMethod::None) => req.json(&serde_json::json!({
+            "client_id": client_id,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        })),
     };
     let resp = req
         .send()
@@ -2359,6 +2413,92 @@ mod tests {
                 value: "Bearer re_test123".to_string(),
             }
         );
+    }
+
+    // ── xAI ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn providers_for_xai_host() {
+        assert_eq!(providers_for_host("api.x.ai"), vec!["xai"]);
+    }
+
+    #[test]
+    fn xai_api_uses_bearer() {
+        let injections = build_app_injections("xai", "api.x.ai", "xai_test123");
+        assert_eq!(injections.len(), 1);
+        assert_eq!(
+            injections[0],
+            Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bearer xai_test123".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn xai_refresh_uses_public_client_form() {
+        let config = refresh_config("xai").expect("xai should have refresh config");
+        assert_eq!(config.token_url, "https://auth.x.ai/oauth2/token");
+        assert!(matches!(config.body_format, TokenBodyFormat::Form));
+        assert!(matches!(config.client_auth, ClientCredentialMethod::None));
+    }
+
+    #[tokio::test]
+    async fn xai_refresh_posts_public_client_form_and_parses_rotation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock token endpoint");
+        let addr = listener.local_addr().expect("mock token endpoint addr");
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let mut buf = vec![0_u8; 8192];
+            let n = stream.read(&mut buf).await.expect("read request");
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let lower = request.to_ascii_lowercase();
+
+            assert!(request.starts_with("POST /token HTTP/1.1"));
+            assert!(lower.contains("content-type: application/x-www-form-urlencoded"));
+            assert!(request.contains("client_id=xai-public-test"));
+            assert!(request.contains("refresh_token=rt-old"));
+            assert!(request.contains("grant_type=refresh_token"));
+            assert!(!request.contains("client_secret"));
+
+            let body =
+                r#"{"access_token":"xai-new-access","refresh_token":"rt-new","expires_in":60}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+        });
+
+        let token_url = Box::leak(format!("http://{addr}/token").into_boxed_str());
+        let config = RefreshConfig {
+            token_url,
+            client_id_env: "XAI_TEST_CLIENT_ID",
+            client_secret_env: "",
+            body_format: TokenBodyFormat::Form,
+            client_auth: ClientCredentialMethod::None,
+        };
+
+        std::env::set_var("XAI_TEST_CLIENT_ID", "xai-public-test");
+        let (access_token, expires_at, refresh_token) =
+            refresh_access_token(&config, "rt-old", None, None)
+                .await
+                .expect("refresh succeeds");
+        std::env::remove_var("XAI_TEST_CLIENT_ID");
+
+        assert_eq!(access_token, "xai-new-access");
+        assert_eq!(refresh_token.as_deref(), Some("rt-new"));
+        assert!(expires_at > 0);
+        server.await.expect("mock token endpoint completed");
     }
 
     // ── Cloudflare ─────────────────────────────────────────────────────

@@ -3,18 +3,41 @@ export interface OAuthBuildAuthUrlParams {
   redirectUri: string;
   scopes: string[];
   state: string;
+  codeChallenge?: string;
+  nonce?: string;
 }
 
 export interface OAuthExchangeCodeParams {
   appCredentials: Record<string, string>;
   callbackParams: Record<string, string>;
   redirectUri: string;
+  codeVerifier?: string;
 }
 
 export interface OAuthExchangeResult {
   credentials: Record<string, unknown>;
   scopes: string[];
   metadata?: Record<string, unknown>;
+}
+
+export interface DeviceCodeStartParams {
+  appCredentials: Record<string, string>;
+  scopes: string[];
+}
+
+export interface DeviceCodeStartResult {
+  device_code: string;
+  user_code: string;
+  verification_uri: string;
+  verification_uri_complete?: string;
+  expires_in: number;
+  interval: number;
+  message?: string;
+}
+
+export interface DeviceCodeExchangeParams {
+  appCredentials: Record<string, string>;
+  deviceCode: string;
 }
 
 /** Human-friendly description of an OAuth permission/scope. */
@@ -39,9 +62,22 @@ export type ConnectionMethod =
        *  of a query parameter. The bridge page extracts the named param from the
        *  fragment and resubmits it as a query parameter for the server. */
       fragmentCallback?: { paramName: string };
+      /** Public OAuth clients that require PKCE get a server-held verifier. */
+      pkce?: true;
       buildAuthUrl: (params: OAuthBuildAuthUrlParams) => string;
       exchangeCode: (
         params: OAuthExchangeCodeParams,
+      ) => Promise<OAuthExchangeResult>;
+    }
+  | {
+      type: "device_code";
+      defaultScopes?: string[];
+      permissions?: OAuthPermission[];
+      startDeviceAuthorization: (
+        params: DeviceCodeStartParams,
+      ) => Promise<DeviceCodeStartResult>;
+      exchangeDeviceCode: (
+        params: DeviceCodeExchangeParams,
       ) => Promise<OAuthExchangeResult>;
     }
   | {

@@ -985,7 +985,7 @@ impl PolicyEngine {
                             .resolve_byoc_credentials(project_id, provider, connection_id)
                             .await;
                         let (byoc_id, byoc_secret) = match &byoc {
-                            Some((id, secret)) => (Some(id.as_str()), Some(secret.as_str())),
+                            Some((id, secret)) => (Some(id.as_str()), secret.as_deref()),
                             None => (None, None),
                         };
 
@@ -1064,24 +1064,27 @@ impl PolicyEngine {
     /// (EE editions only), for connections with no link (env-minted, no-config
     /// methods, or pre-dating the link) *and* for a link that resolves but
     /// yields no usable pair (config disabled, wrong provider, or missing
-    /// clientId/clientSecret). The org tier is consulted whenever the project
-    /// tier yields no usable pair — row absent OR present but missing
-    /// clientId/clientSecret — the same completeness semantics as the Node
-    /// resolver's project → org chain. Returns
-    /// `Some((client_id, client_secret))` when a usable pair exists.
+    /// clientId/clientSecret, or clientId only for public OAuth clients). The
+    /// org tier is consulted whenever the project tier yields no usable pair —
+    /// row absent OR present but missing required fields — the same
+    /// completeness semantics as the Node resolver's project → org chain.
+    /// Returns `Some((client_id, client_secret))` when usable credentials exist.
     async fn resolve_byoc_credentials(
         &self,
         project_id: &str,
         provider: &str,
         connection_id: &str,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, Option<String>)> {
+        let allow_public_client = apps::refresh_config(provider)
+            .is_some_and(|config| matches!(config.client_auth, apps::ClientCredentialMethod::None));
+
         let linked_row = db::find_app_config_by_connection(&self.pool, connection_id, provider)
             .await
             .map_err(|e| warn!(error = %e, "failed to query linked BYOC app config"))
             .ok()
             .flatten();
         if let Some(row) = linked_row {
-            if let Some(pair) = self.extract_byoc_pair(row).await {
+            if let Some(pair) = self.extract_byoc_pair(row, allow_public_client).await {
                 return Some(pair);
             }
             debug!(
@@ -1097,17 +1100,21 @@ impl PolicyEngine {
             .ok()
             .flatten();
         if let Some(row) = project_row {
-            if let Some(pair) = self.extract_byoc_pair(row).await {
+            if let Some(pair) = self.extract_byoc_pair(row, allow_public_client).await {
                 return Some(pair);
             }
         }
 
         let org_row = self.find_org_app_config(project_id, provider).await?;
-        self.extract_byoc_pair(org_row).await
+        self.extract_byoc_pair(org_row, allow_public_client).await
     }
 
-    /// Extract a usable `(client_id, client_secret)` pair from an AppConfig row.
-    async fn extract_byoc_pair(&self, config: db::AppConfigRow) -> Option<(String, String)> {
+    /// Extract usable OAuth client credentials from an AppConfig row.
+    async fn extract_byoc_pair(
+        &self,
+        config: db::AppConfigRow,
+        allow_public_client: bool,
+    ) -> Option<(String, Option<String>)> {
         // clientId is in settings (plain JSON)
         let client_id = config
             .settings
@@ -1115,6 +1122,10 @@ impl PolicyEngine {
             .and_then(|s| s.get("clientId"))
             .and_then(|v| v.as_str())
             .map(String::from)?;
+
+        if allow_public_client {
+            return Some((client_id, None));
+        }
 
         // clientSecret is in credentials (encrypted)
         let encrypted = config.credentials.as_deref()?;
@@ -1132,7 +1143,7 @@ impl PolicyEngine {
             .and_then(|v| v.as_str())
             .map(String::from)?;
 
-        Some((client_id, client_secret))
+        Some((client_id, Some(client_secret)))
     }
 
     /// Org-level BYOC fallback: the app config of the project's organization.

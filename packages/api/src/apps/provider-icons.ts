@@ -22,6 +22,10 @@ const HOST_ICON_MAP: Record<string, ProviderIcon> = {
     icon: "/icons/openai.svg",
     darkIcon: "/icons/openai-light.svg",
   },
+  "api.x.ai": {
+    name: "xAI / Grok",
+    icon: "/icons/xai.svg",
+  },
   openai: {
     name: "OpenAI",
     icon: "/icons/openai.svg",
@@ -39,6 +43,10 @@ const DOMAIN_ICON_MAP: Record<string, ProviderIcon> = {
     name: "OpenAI",
     icon: "/icons/openai.svg",
     darkIcon: "/icons/openai-light.svg",
+  },
+  "x.ai": {
+    name: "xAI / Grok",
+    icon: "/icons/xai.svg",
   },
   "chatgpt.com": {
     name: "ChatGPT",

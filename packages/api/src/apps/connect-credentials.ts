@@ -67,6 +67,13 @@ export const resolveConnectCredentials = async (
     };
   }
 
+  if (activeMethod.type === "device_code") {
+    return {
+      ok: false,
+      error: `Provider "${provider}" uses device-code OAuth flow, not direct credentials`,
+    };
+  }
+
   if (activeMethod.type === "cloud_only") {
     return {
       ok: false,
